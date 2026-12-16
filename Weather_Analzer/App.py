@@ -8,9 +8,24 @@ import folium
 from streamlit_folium import st_folium
 from datetime import datetime, timedelta
 
-API_KEY = "95ce2dfa2a784f0b979104501252607"
-HIST_API_URL = "http://api.weatherapi.com/v1/history.json"
-FORECAST_API_URL = "http://api.weatherapi.com/v1/forecast.json"
+GEOCODING_API_URL = "https://geocoding-api.open-meteo.com/v1/search"
+ARCHIVE_API_URL = "https://archive-api.open-meteo.com/v1/archive"
+FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast"
+
+WEATHER_CODES = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Depositing rime fog", 51: "Light drizzle", 53: "Drizzle",
+    55: "Dense drizzle", 56: "Freezing drizzle", 57: "Dense freezing drizzle",
+    61: "Slight rain", 63: "Rain", 65: "Heavy rain", 66: "Freezing rain",
+    67: "Heavy freezing rain", 71: "Slight snow", 73: "Snow", 75: "Heavy snow",
+    77: "Snow grains", 80: "Rain showers", 81: "Heavy rain showers",
+    82: "Violent rain showers", 85: "Snow showers", 86: "Heavy snow showers",
+    95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Thunderstorm with heavy hail",
+}
+
+
+def weather_condition(code):
+    return WEATHER_CODES.get(int(code), "Unknown")
 
 # Safety tips dictionary
 SAFETY_TIPS = {
@@ -46,156 +61,154 @@ SAFETY_TIPS = {
     }
 }
 
-def fetch_city_coords_and_country(city, api_key=API_KEY):
-    params = {
-        "key": api_key,
-        "q": city,
-        "days": 1,
-        "aqi": "no",
-        "alerts": "no"
-    }
-    resp = requests.get(FORECAST_API_URL, params=params)
+@st.cache_data(show_spinner=False)
+def fetch_city_coords_and_country(city):
+    resp = requests.get(GEOCODING_API_URL, params={"name": city, "count": 1, "language": "en", "format": "json"}, timeout=20)
     resp.raise_for_status()
     data = resp.json()
-    loc = data['location']
-    return loc['lat'], loc['lon'], loc['country'], loc.get('region', '')
+    results = data.get("results", [])
+    if not results:
+        raise ValueError("Location not found")
+    loc = results[0]
+    return loc["latitude"], loc["longitude"], loc.get("country", ""), loc.get("admin1", "")
 
 @st.cache_data(show_spinner=False)
-def fetch_historical_weather_weatherapi(city, start_date, end_date, api_key=API_KEY):
-    lat, lon, country, region = fetch_city_coords_and_country(city, api_key)
-    all_days = []
-    date = start_date
-    while date <= end_date:
-        params = {
-            "key": api_key,
-            "q": city,
-            "dt": date.strftime('%Y-%m-%d'),
-        }
-        resp = requests.get(HIST_API_URL, params=params)
-        try:
-            data = resp.json()
-        except Exception:
-            date += timedelta(days=1)
-            continue
-        if resp.status_code != 200 or 'forecast' not in data or 'forecastday' not in data['forecast']:
-            date += timedelta(days=1)
-            continue
-        for day in data['forecast']['forecastday']:
-            d = day['day']
-            hour_data = []
-            for hour in day['hour']:
-                hour_data.append({
-                    'time': pd.to_datetime(hour['time']),
-                    'temp_c': hour['temp_c'],
-                    'precip_mm': hour['precip_mm'],
-                    'wind_kph': hour['wind_kph'],
-                    'humidity': hour['humidity'],
-                    'feelslike_c': hour['feelslike_c'],
-                    'condition': hour['condition']['text']
-                })
-            all_days.append({
-                'city': data['location']['name'],
-                'state': region,
-                'country': country,
-                'date': pd.to_datetime(day['date']),
-                'temp_day': d['avgtemp_c'],
-                'temp_min': d['mintemp_c'],
-                'temp_max': d['maxtemp_c'],
-                'rain': d['totalprecip_mm'],
-                'wind_speed': d['maxwind_kph'],
-                'humidity': d['avghumidity'],
-                'condition': d['condition']['text'],
-                'lat': lat,
-                'lon': lon,
-                'hourly_data': hour_data
-            })
-        date += timedelta(days=1)
-    if all_days:
-        return pd.DataFrame(all_days)
-    return pd.DataFrame()
-
-def fetch_forecast_weatherapi(city, days=7, api_key=API_KEY):
+def fetch_historical_weather(city, start_date, end_date):
+    lat, lon, country, region = fetch_city_coords_and_country(city)
     params = {
-        "key": api_key,
-        "q": city,
-        "days": days,
-        "aqi": "no",
-        "alerts": "no"
+        "latitude": lat, "longitude": lon,
+        "start_date": start_date.strftime("%Y-%m-%d"),
+        "end_date": end_date.strftime("%Y-%m-%d"),
+        "daily": "temperature_2m_mean,temperature_2m_min,temperature_2m_max,precipitation_sum,wind_speed_10m_max,weather_code",
+        "hourly": "temperature_2m,precipitation,wind_speed_10m,relative_humidity_2m,apparent_temperature,weather_code",
+        "timezone": "auto",
     }
-    resp = requests.get(FORECAST_API_URL, params=params)
+    resp = requests.get(ARCHIVE_API_URL, params=params, timeout=30)
     resp.raise_for_status()
     data = resp.json()
-    loc = data['location']
+    daily = data.get("daily", {})
+    hourly = data.get("hourly", {})
+    hourly_by_date = {}
+    for j, hour_time in enumerate(hourly.get("time", [])):
+        hour_date = pd.to_datetime(hour_time).date()
+        hourly_by_date.setdefault(hour_date, []).append(j)
+    rows = []
+    for i, day_time in enumerate(daily.get("time", [])):
+        day = pd.to_datetime(day_time)
+        hour_data = []
+        for j in hourly_by_date.get(day.date(), []):
+            hour_time = hourly["time"][j]
+            hour_data.append({
+                "time": pd.to_datetime(hour_time), "temp_c": hourly["temperature_2m"][j],
+                "precip_mm": hourly["precipitation"][j], "wind_kph": hourly["wind_speed_10m"][j],
+                "humidity": hourly["relative_humidity_2m"][j],
+                "feelslike_c": hourly["apparent_temperature"][j],
+                "condition": weather_condition(hourly["weather_code"][j]),
+            })
+        rows.append({
+            "city": city, "state": region, "country": country, "date": day,
+            "temp_day": daily["temperature_2m_mean"][i], "temp_min": daily["temperature_2m_min"][i],
+            "temp_max": daily["temperature_2m_max"][i], "rain": daily["precipitation_sum"][i],
+            "wind_speed": daily["wind_speed_10m_max"][i],
+            "humidity": pd.Series([hour["humidity"] for hour in hour_data], dtype="float64").mean(),
+            "condition": weather_condition(daily["weather_code"][i]),
+            "lat": lat, "lon": lon, "hourly_data": hour_data,
+        })
+    return pd.DataFrame(rows)
+
+@st.cache_data(show_spinner=False)
+def fetch_forecast(city, days=7):
+    lat, lon, country, region = fetch_city_coords_and_country(city)
+    params = {
+        "latitude": lat, "longitude": lon, "forecast_days": days,
+        "daily": "temperature_2m_mean,temperature_2m_min,temperature_2m_max,precipitation_sum,wind_speed_10m_max,weather_code",
+        "hourly": "relative_humidity_2m",
+        "timezone": "auto",
+    }
+    resp = requests.get(FORECAST_API_URL, params=params, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
     forecast_days = []
-    for day in data['forecast']['forecastday']:
-        d = day['day']
+    daily = data["daily"]
+    hourly = data.get("hourly", {})
+    hourly_dates = pd.to_datetime(hourly.get("time", [])).date
+    humidity_by_date = {}
+    for date_value, humidity in zip(hourly_dates, hourly.get("relative_humidity_2m", [])):
+        if humidity is not None:
+            humidity_by_date.setdefault(date_value, []).append(humidity)
+    for i, day in enumerate(daily["time"]):
+        day_date = pd.to_datetime(day).date()
+        humidity_values = humidity_by_date.get(day_date, [])
         forecast_days.append({
-            'city': loc['name'],
-            'state': loc.get('region', ''),
-            'country': loc['country'],
-            'date': pd.to_datetime(day['date']),
-            'temp_day': d['avgtemp_c'],
-            'temp_min': d['mintemp_c'],
-            'temp_max': d['maxtemp_c'],
-            'rain': d['totalprecip_mm'],
-            'wind_speed': d['maxwind_kph'],
-            'humidity': d['avghumidity'],
-            'condition': d['condition']['text'],
-            'lat': loc['lat'],
-            'lon': loc['lon'],
+            "city": city, "state": region, "country": country, "date": pd.to_datetime(day),
+            "temp_day": daily["temperature_2m_mean"][i], "temp_min": daily["temperature_2m_min"][i],
+            "temp_max": daily["temperature_2m_max"][i], "rain": daily["precipitation_sum"][i],
+            "wind_speed": daily["wind_speed_10m_max"][i],
+            "humidity": float(np.mean(humidity_values)) if humidity_values else np.nan,
+            "condition": weather_condition(daily["weather_code"][i]), "lat": lat, "lon": lon,
         })
     return pd.DataFrame(forecast_days)
 
 def detect_extremes(df, temp_thresh=35, rain_thresh=30, wind_thresh=50):
-    df['extreme_temp'] = df['temp_max'] > temp_thresh
-    df['extreme_rain'] = df['rain'] > rain_thresh
-    df['extreme_wind'] = df['wind_speed'] > wind_thresh
+    df = df.copy()
+    for column in ('temp_max', 'rain', 'wind_speed'):
+        df[column] = pd.to_numeric(df[column], errors='coerce')
+    df['extreme_temp'] = df['temp_max'].gt(temp_thresh).fillna(False)
+    df['extreme_rain'] = df['rain'].gt(rain_thresh).fillna(False)
+    df['extreme_wind'] = df['wind_speed'].gt(wind_thresh).fillna(False)
     df['extreme_any'] = df[['extreme_temp', 'extreme_rain', 'extreme_wind']].any(axis=1)
     return df
 
 def plot_temperature_trend(df, city, highlight_extremes=True):
     data = df[df['city'] == city].copy()
+    data = data.sort_values('date').reset_index(drop=True)
     data['date_str'] = data['date'].dt.strftime('%b %d')
+    x = np.arange(len(data))
 
     fig, ax = plt.subplots(figsize=(12, 6), constrained_layout=True)
-    ax.fill_between(data['date_str'], data['temp_min'], data['temp_max'],
+    ax.fill_between(x, data['temp_min'], data['temp_max'],
                     color='skyblue', alpha=0.3, label='Daily Range')
-    sns.lineplot(data=data, x='date_str', y='temp_day', marker='o',
-                 color='royalblue', linewidth=2.5, label='Avg Temp', ax=ax)
+    ax.plot(x, data['temp_day'], marker='o', color='royalblue', linewidth=2.5, label='Avg Temp')
     if highlight_extremes and data['extreme_temp'].any():
         extreme_data = data[data['extreme_temp']]
-        ax.scatter(extreme_data['date_str'], extreme_data['temp_max'],
+        ax.scatter(extreme_data.index, extreme_data['temp_max'],
                    color='red', s=100, label='Extreme Heat', zorder=5)
     ax.set_title(f"Temperature Trend - {city}", fontsize=16, pad=20)
     ax.set_xlabel("Date", fontsize=12)
     ax.set_ylabel("Temperature (°C)", fontsize=12)
+    tick_positions = np.unique(np.linspace(0, len(data) - 1, min(len(data), 12), dtype=int))
+    ax.set_xticks(tick_positions)
+    ax.set_xticklabels(data.loc[tick_positions, 'date_str'])
     ax.legend(loc='upper left', fontsize=10)
     plt.xticks(rotation=45, ha='right')
     ax.grid(True, linestyle='--', alpha=0.7)
     return fig
 
 def plot_hourly_weather(hourly_data, city, date):
+    hourly_data = hourly_data.copy()
+    hourly_data['hour'] = pd.to_datetime(hourly_data['time']).dt.strftime('%H:%M')
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
     fig.suptitle(f"Hourly Weather Details - {city} ({date.date()})", fontsize=16, y=1.02)
-    sns.lineplot(data=hourly_data, x='time', y='temp_c', ax=axes[0, 0], marker='o', color='red')
+    sns.lineplot(data=hourly_data, x='hour', y='temp_c', ax=axes[0, 0], marker='o', color='red')
     axes[0, 0].set_title("Temperature (°C)")
     axes[0, 0].set_xlabel("")
     axes[0, 0].grid(True, linestyle='--', alpha=0.5)
-    sns.barplot(data=hourly_data, x='time', y='precip_mm', ax=axes[0, 1], color='blue')
+    sns.barplot(data=hourly_data, x='hour', y='precip_mm', ax=axes[0, 1], color='blue')
     axes[0, 1].set_title("Precipitation (mm)")
     axes[0, 1].set_xlabel("")
     axes[0, 1].grid(True, linestyle='--', alpha=0.5)
-    sns.lineplot(data=hourly_data, x='time', y='wind_kph', ax=axes[1, 0], marker='o', color='green')
+    sns.lineplot(data=hourly_data, x='hour', y='wind_kph', ax=axes[1, 0], marker='o', color='green')
     axes[1, 0].set_title("Wind Speed (kph)")
     axes[1, 0].set_xlabel("")
     axes[1, 0].grid(True, linestyle='--', alpha=0.5)
-    sns.lineplot(data=hourly_data, x='time', y='humidity', ax=axes[1, 1], marker='o', color='purple')
+    sns.lineplot(data=hourly_data, x='hour', y='humidity', ax=axes[1, 1], marker='o', color='purple')
     axes[1, 1].set_title("Humidity (%)")
     axes[1, 1].set_xlabel("")
     axes[1, 1].grid(True, linestyle='--', alpha=0.5)
     for ax in axes.flat:
-        ax.set_xticklabels([pd.to_datetime(t.get_text()).strftime('%H:%M') for t in ax.get_xticklabels()],
-                           rotation=45, ha='right')
+        ax.tick_params(axis='x', labelrotation=45)
+        for label in ax.get_xticklabels():
+            label.set_ha('right')
     plt.tight_layout()
     return fig
 
@@ -348,71 +361,149 @@ def main():
     st.set_page_config(page_title="Advanced Weather Dashboard", page_icon="🌦️", layout="wide")
     st.markdown("""
     <style>
-    .css-1aumxhk, .css-1v3fvcr, .st-bb, .st-at, .st-ae, .css-1q1n0ol, .css-1q8dd3e, .css-1q8dd3e p, .css-1q8dd3e h1, .css-1q8dd3e h2, .css-1q8dd3e h3, .css-1q8dd3e h4, .css-1q8dd3e h5, .css-1q8dd3e h6, .markdown-text-container, .stMarkdown, .stCaption, .stAlert, .stDataFrame, .stMetric, .stTitle, .stHeader, .stSubheader {
-        color: #ffffff !important;
+    :root {
+        --ink: #eaf4ff;
+        --muted: #a9c0d4;
+        --surface: #10283b;
+        --surface-raised: #17364d;
+        --accent: #48d6c5;
+        --accent-strong: #1bb7a5;
+        --gold: #ffd27a;
     }
-    .main {background-color: #101010;}
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 10px;
+    [data-testid="stAppViewContainer"] {
+        color: var(--ink);
+        background:
+            radial-gradient(ellipse at 12% 0%, rgba(34, 105, 139, .38), transparent 38%),
+            linear-gradient(145deg, #091725 0%, #10283b 52%, #102337 100%);
     }
-    .stTabs [data-baseweb="tab"] {
-        background-color: #000000;
-        color: #ffffff;
-        border-radius: 4px 4px 0 0;
-        padding: 10px 20px;
-        margin-right: 5px;
+    [data-testid="stHeader"] { background: rgba(9, 23, 37, .72); }
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #10283b 0%, #0b1e2e 100%);
+        border-right: 1px solid rgba(155, 207, 227, .16);
     }
-    .stTabs [data-baseweb="tab"]:hover {
-        background-color: #333333;
-        color: #ffffff;
+    [data-testid="stAppViewContainer"] .main .block-container {
+        max-width: 1500px;
+        padding-top: 2.2rem;
+        padding-bottom: 3rem;
     }
-    .stTabs [aria-selected="true"] {
-        background-color: #000000;
-        color: #ffffff;
+    [data-testid="stMarkdownContainer"], [data-testid="stWidgetLabel"] p,
+    [data-testid="stCaptionContainer"], .stMarkdown, label { color: var(--ink); }
+    [data-testid="stAppViewContainer"] h1 {
+        color: #f4fbff;
+        letter-spacing: -.035em;
+        font-weight: 750;
     }
-    .stAlert {
-        padding: 20px;
-        border-radius: 4px;
-        color: #ffffff !important;
-        background-color: #3a3a3a !important;
+    [data-testid="stAppViewContainer"] h2,
+    [data-testid="stAppViewContainer"] h3 { color: #d9f4f4; }
+    [data-testid="stCaptionContainer"] { color: var(--muted); }
+    a { color: var(--accent) !important; }
+    [data-testid="stTabs"] [data-baseweb="tab-list"] {
+        gap: .45rem;
+        padding: .45rem;
+        background: rgba(7, 22, 35, .72);
+        border: 1px solid rgba(155, 207, 227, .14);
+        border-radius: 14px;
     }
-    .stDataFrame {
-        border: 1px solid #e0e0e0;
-        color: #ffffff !important;
-        background-color: #1a1a1a !important;
+    [data-testid="stTabs"] button[role="tab"] {
+        color: var(--muted);
+        border-radius: 10px;
+        padding: .65rem 1rem;
+        transition: background .18s ease, color .18s ease;
     }
-    .css-1v3fvcr {
-        padding: 1rem 1rem 0rem;
-        background-color: #222222;
-        color: #ffffff !important;
+    [data-testid="stTabs"] button[role="tab"]:hover {
+        color: var(--ink);
+        background: rgba(72, 214, 197, .1);
     }
-    .stButton>button {
-        background-color: #000000;
-        color: #ffffff;
-        border-radius: 4px;
+    [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
+        color: #062b30;
+        background: var(--accent);
+        font-weight: 700;
     }
-    .stButton>button:hover {
-        background-color: #333333;
-        color: #ffffff;
+    [data-testid="stMetric"] {
+        background: linear-gradient(145deg, rgba(23, 54, 77, .96), rgba(16, 40, 59, .96));
+        border: 1px solid rgba(144, 206, 224, .2);
+        padding: 1rem 1.15rem;
+        border-radius: 16px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, .14);
     }
+    [data-testid="stMetricLabel"] { color: var(--muted); }
+    [data-testid="stMetricValue"] { color: #f2fbff; }
+    [data-testid="stMetricDelta"] { color: var(--accent); }
+    [data-testid="stButton"] button, [data-testid="stDownloadButton"] button {
+        color: #062b30;
+        background: linear-gradient(110deg, #48d6c5, #8ce7d9);
+        border: 0;
+        border-radius: 11px;
+        padding: .55rem 1rem;
+        font-weight: 700;
+        box-shadow: 0 5px 16px rgba(27, 183, 165, .18);
+        transition: transform .15s ease, box-shadow .15s ease;
+    }
+    [data-testid="stButton"] button:hover, [data-testid="stDownloadButton"] button:hover {
+        color: #062b30;
+        background: #8ce7d9;
+        transform: translateY(-1px);
+        box-shadow: 0 8px 20px rgba(27, 183, 165, .28);
+    }
+    [data-baseweb="input"] > div, [data-baseweb="textarea"] > div,
+    [data-baseweb="select"] > div {
+        color: var(--ink);
+        background: #10283b;
+        border-color: rgba(155, 207, 227, .28);
+        border-radius: 10px;
+    }
+    [data-testid="stDateInput"] input { color: var(--ink); }
+    [data-testid="stExpander"] {
+        background: rgba(16, 40, 59, .72);
+        border: 1px solid rgba(155, 207, 227, .18);
+        border-radius: 13px;
+    }
+    [data-testid="stAlert"] { border-radius: 12px; }
+    [data-testid="stDataFrame"] {
+        border: 1px solid rgba(155, 207, 227, .2);
+        border-radius: 12px;
+        overflow: hidden;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background: rgba(16, 40, 59, .55);
+        border-color: rgba(155, 207, 227, .18);
+        border-radius: 14px;
+    }
+    hr { border-color: rgba(155, 207, 227, .18); }
     </style>
     """, unsafe_allow_html=True)
+    plt.rcParams.update({
+        "figure.facecolor": "#10283b",
+        "axes.facecolor": "#10283b",
+        "axes.edgecolor": "#7694a8",
+        "axes.labelcolor": "#d9e7f0",
+        "axes.titlecolor": "#f2fbff",
+        "xtick.color": "#bfd0dc",
+        "ytick.color": "#bfd0dc",
+        "text.color": "#eaf4ff",
+        "grid.color": "#476175",
+        "legend.facecolor": "#17364d",
+        "legend.edgecolor": "#476175",
+    })
     st.title("🌦️ Advanced Weather Analytics Dashboard")
     st.write("""
     Explore historical weather patterns, detect extreme events, and get safety recommendations.
-    Data provided by WeatherAPI.com.
+    Historical observations and forecasts from Open-Meteo, with location search powered by GeoNames.
     """)
     with st.sidebar:
         st.header("🔍 Search Parameters")
-        cities = st.text_input("Cities (comma-separated)", "London,Paris,New York,Tokyo")
-        city_list = [city.strip() for city in cities.split(",") if city.strip()]
-        today = datetime.today()
-        min_date = today - timedelta(days=365)
-        max_date = today
+        cities = st.text_input(
+            "Cities (separated by semicolons)", "London; Paris; New York; Tokyo",
+            help="For ambiguous names, add a country, for example: Paris, France; London, UK.",
+        )
+        city_list = list(dict.fromkeys(city.strip() for city in cities.split(";") if city.strip()))
+        today = datetime.today().date()
+        min_date = datetime(1940, 1, 1).date()
+        max_date = today - timedelta(days=5)
         start_date = st.date_input("Start Date", min_value=min_date, max_value=max_date,
-                                   value=today - timedelta(days=30))
+                                   value=max_date - timedelta(days=30))
         end_date = st.date_input("End Date", min_value=min_date, max_value=max_date,
-                                 value=today)
+                                 value=max_date)
         if start_date > end_date:
             st.error("Start date must be before end date.")
             st.stop()
@@ -423,49 +514,35 @@ def main():
         st.markdown("---")
         st.markdown("""
         **Note:**  
-        - Data availability depends on WeatherAPI.com  
-        - Historical data may be limited for some locations  
+        - Historical data coverage varies by location and has about a 5-day delay
+        - Location search may return the first matching city
         - Processing may take a moment for longer date ranges
         """)
     if 'weather_data' not in st.session_state:
         st.session_state['weather_data'] = None
-        st.session_state['last_params'] = {}
-    params_now = {
-        'cities': tuple(city_list),
-        'start_date': start_date,
-        'end_date': end_date,
-        'temp_thresh': temp_thresh,
-        'rain_thresh': rain_thresh,
-        'wind_thresh': wind_thresh
-    }
     fetch_clicked = st.sidebar.button("Fetch and Analyze Data", use_container_width=True)
-    should_fetch = (
-            fetch_clicked or
-            st.session_state['weather_data'] is None or
-            st.session_state['last_params'] != params_now
-    )
-    if should_fetch and city_list:
+    if fetch_clicked and not city_list:
+        st.error("Enter at least one city to fetch weather data.")
+    if fetch_clicked and city_list:
         all_dfs = []
         with st.spinner("Fetching historical weather data... (this may take a minute)"):
             progress_bar = st.progress(0)
             for i, city in enumerate(city_list):
                 try:
-                    df = fetch_historical_weather_weatherapi(city, start_date, end_date)
+                    df = fetch_historical_weather(city, start_date, end_date)
                     if not df.empty:
                         all_dfs.append(df)
                     progress_bar.progress((i + 1) / len(city_list))
                 except Exception as e:
-                    st.warning(f"Failed for {city}: {str(e)}")
+                    st.warning(f"Could not fetch weather data for {city}. Check the city name, date range, and network connection.")
                     progress_bar.progress((i + 1) / len(city_list))
         if all_dfs:
             df = pd.concat(all_dfs, ignore_index=True)
             df = detect_extremes(df, temp_thresh, rain_thresh, wind_thresh)
             st.session_state['weather_data'] = df
-            st.session_state['last_params'] = params_now
             st.success("Data loaded successfully!")
         else:
             st.session_state['weather_data'] = None
-            st.session_state['last_params'] = params_now
             st.error("No data could be fetched. Please check your inputs.")
 
     df = st.session_state['weather_data']
@@ -569,16 +646,16 @@ def main():
             st.dataframe(df.drop(columns=['hourly_data']).head(20), use_container_width=True)
         with tab5:
             st.subheader("Upcoming Weather Forecast")
-            forecast_days = st.slider("Forecast Days", 1, 14, 7)
+            forecast_days = st.slider("Forecast Days", 1, 16, 7)
             forecast_dfs = []
             with st.spinner("Fetching forecast data..."):
                 for city in city_list:
                     try:
-                        forecast_df = fetch_forecast_weatherapi(city, days=forecast_days)
+                        forecast_df = fetch_forecast(city, days=forecast_days)
                         if not forecast_df.empty:
                             forecast_dfs.append(forecast_df)
                     except Exception as e:
-                        st.warning(f"Failed for {city}: {e}")
+                        st.warning(f"Could not fetch the forecast for {city}. Check the city name and network connection.")
             if forecast_dfs:
                 forecast_df = pd.concat(forecast_dfs, ignore_index=True)
                 forecast_df = detect_extremes(forecast_df, temp_thresh, rain_thresh, wind_thresh)
@@ -637,7 +714,7 @@ def main():
         st.warning("The fetched data is empty. Please try different parameters.")
     st.markdown("---")
     st.caption("""
-    *This dashboard uses weather data from [WeatherAPI.com](https://www.weatherapi.com/).  
+    *Weather data provided by [Open-Meteo](https://open-meteo.com/); location data based on GeoNames.
     For emergency weather alerts, always check your local meteorological service.*
     """)
 
